@@ -161,3 +161,18 @@ py_test(
         "@accounting_py_pip_deps//numpy",
     ],
 )
+
+py_test(
+    name = "sampled_without_replacement_accountant_test",
+    srcs = ["sampled_without_replacement_accountant_test.py"],
+    python_version = "PY3",
+    srcs_version = "PY3",
+    deps = [
+        ":dp_event",
+        ":privacy_accountant",
+        "//dp_accounting/pld:pld_privacy_accountant",
+        "//dp_accounting/rdp:rdp_privacy_accountant",
+        "@accounting_py_pip_deps//absl_py",
+        "@accounting_py_pip_deps//numpy",
+    ],
+)
