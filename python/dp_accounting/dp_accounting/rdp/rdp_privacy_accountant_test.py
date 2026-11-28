@@ -1389,6 +1389,357 @@ class RdpPrivacyAccountantTest(
     ):
       accountant.compose(event)
 
+  # ---------------------------------------------------------------------------
+  # Tests for the Poisson-subsampled Gaussian mechanism: consistency between
+  # the fractional-order Renyi budget, the integer-order special case, and the
+  # published (epsilon, delta) upper bound after repeated composition.
+  #
+  # These tests derive their expectations from the mechanism definition and the
+  # mathematical contracts documented in `rdp_privacy_accountant.py` (the
+  # integer/fractional A_alpha formulas of Mironov et al., arXiv:1908.10530
+  # Sec 3.3, and the RDP->(epsilon, delta) conversion of arXiv:2004.00010
+  # Prop. 12). They do not use the implementation's own output as the oracle.
+  # ---------------------------------------------------------------------------
+
+  # (q, noise_multiplier, integer order) triples used by the order-selection
+  # tests. They cover small/moderate sampling rates and several noise levels.
+  @parameterized.named_parameters(
+      ('small_q', 1e-3, 2.0, 5),
+      ('medium_q', 0.01, 1.0, 3),
+      ('large_q', 0.1, 4.0, 2),
+      ('tiny_q', 1e-4, 1.0, 10),
+  )
+  def test_integer_and_fractional_orders_describe_same_mechanism(
+      self, q, sigma, integer_order
+  ):
+    """The two A_alpha code paths must agree at a shared order.
+
+    `_compute_log_a_int` (finite binomial sum) and `_compute_log_a_frac`
+    (infinite series, arXiv:1908.10530 Sec 3.3) are two numerical
+    approximations of the same quantity, A_alpha = E_mu0[(mu1/mu0)^alpha],
+    for the same Poisson-subsampled Gaussian mechanism. Evaluating the
+    fractional formula an epsilon on either side of an integer order must
+    reproduce the exact integer-order value up to floating-point error; a
+    systematic gap would mean the two paths describe different mechanisms.
+    """
+    epsilon = 1e-6
+    log_a_integer = rdp_privacy_accountant._compute_log_a(
+        q, sigma, float(integer_order)
+    )
+    log_a_fractional_below = rdp_privacy_accountant._compute_log_a(
+        q, sigma, integer_order - epsilon
+    )
+    log_a_fractional_above = rdp_privacy_accountant._compute_log_a(
+        q, sigma, integer_order + epsilon
+    )
+    # Both fractional evaluations are the same mechanism, so they bracket the
+    # integer value with only numerical (not structural) disagreement.
+    scale = max(abs(log_a_integer), 1e-12)
+    self.assertLess(
+        abs(log_a_fractional_below - log_a_integer) / scale, 1e-4
+    )
+    self.assertLess(
+        abs(log_a_fractional_above - log_a_integer) / scale, 1e-4
+    )
+
+  @parameterized.named_parameters(
+      ('small_q', 1e-3, 2.0, 5),
+      ('medium_q', 0.01, 1.0, 3),
+      ('large_q', 0.1, 4.0, 2),
+      ('tiny_q', 1e-4, 1.0, 10),
+  )
+  def test_fractional_order_matches_independent_multiprecision_oracle(
+      self, q, sigma, integer_order
+  ):
+    """Fractional A_alpha agrees with a high-precision numerical integration.
+
+    The expectation A_alpha = integral mu0(z) * ((1-q) + q*exp((2z-1)/(2
+    sigma^2)))^alpha dz is evaluated independently with mpmath arbitrary-
+    precision quadrature, rather than by the series under test. This pins the
+    fractional approximation to the mechanism definition instead of to the
+    implementation's own outputs.
+    """
+    for alpha in (integer_order - 1e-3, integer_order + 1e-3):
+      log_a = rdp_privacy_accountant._compute_log_a_frac(q, sigma, alpha)
+      log_a_mp = _log_float_mp(_compute_a_mp(sigma, q, alpha))
+      np.testing.assert_allclose(
+          log_a, log_a_mp, rtol=2e-3, atol=1e-8
+      )
+
+  @parameterized.named_parameters(
+      ('tiny_q', 1e-6, 1.0),
+      ('small_q', 1e-3, 1.0),
+      ('medium_q', 0.01, 2.0),
+      ('large_q', 0.5, 4.0),
+      ('near_one_q', 0.99, 1.0),
+  )
+  def test_rdp_at_order_two_matches_closed_form(self, q, sigma):
+    """RDP(2) equals the analytic closed form of the mechanism definition.
+
+    For Poisson subsampling with rate q and Gaussian noise multiplier sigma,
+    A_2 = (1-q)^2 + 2q(1-q) + q^2 exp(1/sigma^2)
+        = 1 + q^2 (exp(1/sigma^2) - 1),
+    hence RDP(2) = log(A_2). The numerically stable expression
+    log1p(q^2 expm1(1/sigma^2)) is an independent, exact expectation; it is
+    valid across the whole range of q, including q close to one where the
+    small-q approximation q^2 exp(1/sigma^2) breaks down.
+    """
+    expected = math.log1p(q**2 * math.expm1(1.0 / sigma**2))
+    got = rdp_privacy_accountant._compute_rdp_poisson_subsampled_gaussian(
+        q, sigma, np.array([2.0])
+    )[0]
+    self.assertAlmostEqual(got, expected, delta=max(expected * 1e-6, 1e-12))
+
+  def test_rdp_is_convex_between_integer_orders(self):
+    """Renyi divergence as a function of the order is convex.
+
+    Convexity of log A_alpha in alpha is a structural property of the
+    mechanism, independent of which numerical path computes it. The RDP
+    values exposed by the accountant are the normalized divergences
+    log A_alpha / (alpha - 1); a midpoint fractional order between two
+    neighboring integer orders must therefore not exceed their linear
+    interpolation.
+    """
+    q, sigma = 0.05, 1.5
+    for lower_order, upper_order in ((2.0, 3.0), (4.0, 5.0), (9.0, 10.0)):
+      mid_order = (lower_order + upper_order) / 2
+      orders = np.array([lower_order, mid_order, upper_order])
+      rdp_values = (
+          rdp_privacy_accountant._compute_rdp_poisson_subsampled_gaussian(
+              q, sigma, orders
+          )
+      )
+      chord = 0.5 * (rdp_values[0] + rdp_values[2])
+      self.assertLessEqual(rdp_values[1], chord + 1e-12)
+
+  def test_non_converged_fractional_order_is_excluded_not_optimistic(self):
+    """An order without a reliable numerical value yields no loose budget.
+
+    When `_compute_log_a_frac` does not converge within its iteration budget
+    it returns +inf, which the RDP->(epsilon, delta) conversion must treat as
+    an unusable order, never as a finite (optimistic) guarantee. After
+    repeated composition the inf must propagate, no NaN may appear, and the
+    published epsilon must equal the one computed using only the converged
+    orders. If every order fails, the published budget must be infinite.
+    """
+    q, sigma = 0.1, 1.0
+    failing_orders = np.array([1.1, 1.2, 1.3, 1.4, 1.5])
+    steps = 50
+    event = dp_event.SelfComposedDpEvent(
+        dp_event.PoissonSampledDpEvent(q, dp_event.GaussianDpEvent(sigma)),
+        steps,
+    )
+
+    accountant = rdp_privacy_accountant.RdpAccountant(failing_orders)
+    with self.assertLogs(level='WARNING') as logs:
+      accountant.compose(event)
+    self.assertTrue(
+        any('failed to converge' in line for line in logs.output)
+    )
+    # Every unsupported order is infinite (not finite/NaN) after composition.
+    self.assertTrue(np.all(np.isinf(accountant._rdp)))
+    self.assertFalse(np.any(np.isnan(accountant._rdp)))
+    # With no reliable order, no finite privacy promise may be published.
+    self.assertEqual(accountant.get_epsilon(1e-5), np.inf)
+    self.assertEqual(accountant.get_delta(1.0), 1.0)
+
+    # Adding converged orders must give the same epsilon whether or not the
+    # failing orders are present: excluding an unusable order is conservative
+    # and must not silently loosen the published bound.
+    mixed_orders = np.concatenate(
+        [failing_orders, np.array([2.0, 5.0, 10.0, 32.0])]
+    )
+    mixed_accountant = rdp_privacy_accountant.RdpAccountant(mixed_orders)
+    mixed_accountant.compose(event)
+    reliable_accountant = rdp_privacy_accountant.RdpAccountant(
+        np.array([2.0, 5.0, 10.0, 32.0])
+    )
+    reliable_accountant.compose(event)
+    for target_delta in (1e-5, 1e-10):
+      self.assertAlmostEqual(
+          mixed_accountant.get_epsilon(target_delta),
+          reliable_accountant.get_epsilon(target_delta),
+      )
+
+  def test_integer_orders_never_fail_where_fractional_orders_do(self):
+    """The integer binomial-sum path stays finite in regimes where frac fails.
+
+    Integer orders use a finite sum of alpha+1 terms and therefore need no
+    convergence cutoff. In a regime where low fractional orders fail, every
+    integer order must still produce a finite, usable RDP value, so the
+    mechanism always retains at least one reliable order to publish from.
+    """
+    q, sigma = 0.1, 1.0
+    integer_orders = np.arange(2, 33, dtype=float)
+    rdp_values = (
+        rdp_privacy_accountant._compute_rdp_poisson_subsampled_gaussian(
+            q, sigma, integer_orders
+        )
+    )
+    self.assertTrue(np.all(np.isfinite(rdp_values)))
+    self.assertTrue(np.all(rdp_values >= 0))
+
+  def test_repeated_composition_scales_renyi_budget_linearly(self):
+    """Self-composition adds RDP budgets at every order (RDP composition).
+
+    RDP composes additively: n applications of a mechanism with per-order RDP
+    r(alpha) have RDP n*r(alpha). This is the contract connecting the
+    per-mechanism fractional budget to the budget published after many
+    iterations; it must hold order-by-order, including for fractional
+    orders, and the resulting epsilon must never decrease as more steps are
+    composed.
+    """
+    q, sigma = 0.01, 1.0
+    orders = np.array([1.5, 2.0, 2.5, 5.0, 10.0, 32.0])
+    single_step = (
+        rdp_privacy_accountant._compute_rdp_poisson_subsampled_gaussian(
+            q, sigma, orders
+        )
+    )
+    steps = 37
+    accountant = rdp_privacy_accountant.RdpAccountant(orders)
+    accountant.compose(
+        dp_event.SelfComposedDpEvent(
+            dp_event.PoissonSampledDpEvent(
+                q, dp_event.GaussianDpEvent(sigma)
+            ),
+            steps,
+        )
+    )
+    np.testing.assert_allclose(accountant._rdp, steps * single_step)
+
+    target_delta = 1e-7
+    previous_epsilon = 0.0
+    for composed_steps in (1, 2, 5, 10, 100, 1000):
+      composed_accountant = rdp_privacy_accountant.RdpAccountant(orders)
+      composed_accountant.compose(
+          dp_event.SelfComposedDpEvent(
+              dp_event.PoissonSampledDpEvent(
+                  q, dp_event.GaussianDpEvent(sigma)
+              ),
+              composed_steps,
+          )
+      )
+      epsilon = composed_accountant.get_epsilon(target_delta)
+      self.assertGreaterEqual(epsilon, previous_epsilon - 1e-12)
+      previous_epsilon = epsilon
+
+  def test_finer_order_grid_can_only_tighten_published_epsilon(self):
+    """Adding orders takes the minimum over more candidates.
+
+    The published epsilon is min over orders of the per-order conversion
+    (arXiv:2004.00010 Prop. 12), so enriching the order grid with fractional
+    orders can only reduce (tighten) the bound, never increase it, provided
+    all added orders converge. The fractional grid must therefore yield an
+    epsilon no larger than the integer-only grid for the same composed
+    mechanism.
+    """
+    q, sigma, steps = 0.01, 1.0, 100
+    event = dp_event.SelfComposedDpEvent(
+        dp_event.PoissonSampledDpEvent(q, dp_event.GaussianDpEvent(sigma)),
+        steps,
+    )
+    integer_orders = np.arange(2, 33, dtype=float)
+    fractional_orders = np.arange(1.5, 10.51, 0.25)
+    enriched_orders = np.unique(
+        np.concatenate([integer_orders, fractional_orders])
+    )
+
+    integer_accountant = rdp_privacy_accountant.RdpAccountant(integer_orders)
+    integer_accountant.compose(event)
+    enriched_accountant = rdp_privacy_accountant.RdpAccountant(enriched_orders)
+    enriched_accountant.compose(event)
+    # All enriched orders converge in this regime.
+    self.assertTrue(np.all(np.isfinite(enriched_accountant._rdp)))
+    target_delta = 1e-7
+    self.assertLessEqual(
+        enriched_accountant.get_epsilon(target_delta),
+        integer_accountant.get_epsilon(target_delta) + 1e-12,
+    )
+
+  def test_tiny_sampling_rate_keeps_interpretable_finite_upper_bound(self):
+    """Small-q composition still yields a finite, explainable guarantee.
+
+    Even when the per-step RDP is so small that the KL-based conversion
+    returns epsilon=0 for a given delta, the accountant must still expose an
+    interpretable delta via `get_delta`, and for moderately larger rates the
+    published epsilon must be finite and strictly below the q=1 (no
+    subsampling) baseline. This guards against the small-q numerical regime
+    collapsing into NaN or an unusable bound.
+    """
+    sigma, steps = 1.0, 1000
+
+    # Extremely small rate: epsilon saturates at zero but delta remains a
+    # meaningful, non-negative number well below the target delta.
+    tiny_event = dp_event.SelfComposedDpEvent(
+        dp_event.PoissonSampledDpEvent(
+            1e-9, dp_event.GaussianDpEvent(sigma)
+        ),
+        steps,
+    )
+    tiny_accountant = rdp_privacy_accountant.RdpAccountant()
+    tiny_accountant.compose(tiny_event)
+    self.assertEqual(tiny_accountant.get_epsilon(1e-7), 0)
+    tiny_delta = tiny_accountant.get_delta(1.0)
+    self.assertTrue(np.isfinite(tiny_delta))
+    self.assertGreaterEqual(tiny_delta, 0)
+    self.assertLess(tiny_delta, 1e-7)
+
+    # Moderate small rates: finite positive epsilon, and subsampling must
+    # strictly improve on the same Gaussian mechanism without subsampling.
+    baseline_event = dp_event.SelfComposedDpEvent(
+        dp_event.GaussianDpEvent(sigma), steps
+    )
+    baseline_accountant = rdp_privacy_accountant.RdpAccountant()
+    baseline_accountant.compose(baseline_event)
+    for q in (1e-7, 1e-5, 1e-3):
+      sampled_accountant = rdp_privacy_accountant.RdpAccountant()
+      sampled_accountant.compose(
+          dp_event.SelfComposedDpEvent(
+              dp_event.PoissonSampledDpEvent(
+                  q, dp_event.GaussianDpEvent(sigma)
+              ),
+              steps,
+          )
+      )
+      epsilon = sampled_accountant.get_epsilon(1e-7)
+      self.assertTrue(np.isfinite(epsilon))
+      self.assertGreater(epsilon, 0)
+      self.assertLess(
+          epsilon, baseline_accountant.get_epsilon(1e-7)
+      )
+
+  def test_rdp_bound_dominates_independent_pld_accountant(self):
+    """The RDP-published (epsilon, delta) is a valid upper bound vs PLD.
+
+    The PLD accountant computes a tighter guarantee for the same Poisson-
+    subsampled Gaussian mechanism via an entirely independent privacy-loss-
+    distribution machinery. For the published promise to be valid, the RDP
+    epsilon at fixed delta must be no smaller, and the RDP delta at fixed
+    epsilon no smaller, than the PLD values after identical composition.
+    """
+    # Imported lazily so the RDP module does not hard-depend on PLD.
+    from dp_accounting.pld import pld_privacy_accountant
+
+    q, sigma, steps = 0.01, 1.0, 100
+    event = dp_event.SelfComposedDpEvent(
+        dp_event.PoissonSampledDpEvent(q, dp_event.GaussianDpEvent(sigma)),
+        steps,
+    )
+    rdp_accountant = rdp_privacy_accountant.RdpAccountant()
+    rdp_accountant.compose(event)
+    pld_accountant = pld_privacy_accountant.PLDAccountant()
+    pld_accountant.compose(event)
+
+    self.assertGreaterEqual(
+        rdp_accountant.get_epsilon(1e-7),
+        pld_accountant.get_epsilon(1e-7) - 1e-12,
+    )
+    self.assertGreaterEqual(
+        rdp_accountant.get_delta(1.0),
+        pld_accountant.get_delta(1.0) - 1e-15,
+    )
+
 
 if __name__ == '__main__':
   absltest.main()
