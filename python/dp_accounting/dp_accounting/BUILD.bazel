@@ -161,3 +161,27 @@ py_test(
         "@accounting_py_pip_deps//numpy",
     ],
 )
+
+py_library(
+    name = "calibration_integer_reference",
+    srcs = ["calibration_integer_reference.py"],
+    srcs_version = "PY3",
+    # Independent closed-form privacy formulas and exhaustive integer oracle;
+    # pure Python standard library only.
+)
+
+py_test(
+    name = "calibration_integer_contract_test",
+    size = "small",
+    srcs = ["calibration_integer_contract_test.py"],
+    python_version = "PY3",
+    srcs_version = "PY3",
+    deps = [
+        ":calibration_integer_reference",
+        ":dp_event",
+        ":dp_event_builder",
+        ":mechanism_calibration",
+        "//dp_accounting/pld:pld_privacy_accountant",
+        "@accounting_py_pip_deps//absl_py",
+    ],
+)
